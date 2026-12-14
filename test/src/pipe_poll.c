@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 #define TEST(c)                                                                \
@@ -45,18 +46,55 @@ int main(void) {
   TEST(poll(&pfd, 1, 0) == 1);
   TEST(pfd.revents & POLLOUT);
 
+  // Repeated descriptors and aliases share a wait, but keep their own masks.
+  int alias = dup(fds[0]);
+  TEST(alias >= 0);
+  struct pollfd repeated[] = {
+      {.fd = alias, .events = 0},
+      {.fd = fds[0], .events = POLLIN},
+      {.fd = fds[0], .events = POLLIN},
+      {.fd = alias, .events = POLLIN},
+  };
+  TEST(poll(repeated, 4, 0) == 0);
+  struct timespec timeout = {.tv_nsec = 10000000};
+  TEST(ppoll(repeated, 4, &timeout, NULL) == 0);
+
+  fd_set readers;
+  FD_ZERO(&readers);
+  FD_SET(fds[0], &readers);
+  FD_SET(alias, &readers);
+  struct timeval zero = {0};
+  TEST(select(alias + 1, &readers, NULL, NULL, &zero) == 0);
+  TEST(!FD_ISSET(fds[0], &readers) && !FD_ISSET(alias, &readers));
+
   // Timing out exercises the register-then-cancel path on the read end.
   pfd = (struct pollfd){.fd = fds[0], .events = POLLIN, .revents = 0};
   TEST(poll(&pfd, 1, 50) == 0);
 
   // The pipe still works after a cancelled poll registration.
   TEST(write(fds[1], "x", 1) == 1);
+  TEST(poll(repeated, 4, 0) == 3);
+  TEST(repeated[0].revents == 0);
+  for (int i = 1; i < 4; ++i)
+    TEST(repeated[i].revents == POLLIN);
+  FD_SET(fds[0], &readers);
+  FD_SET(alias, &readers);
+  TEST(pselect(alias + 1, &readers, NULL, NULL, &timeout, NULL) == 2);
+  TEST(FD_ISSET(fds[0], &readers) && FD_ISSET(alias, &readers));
+  TEST(close(alias) == 0);
   pfd = (struct pollfd){.fd = fds[0], .events = POLLIN, .revents = 0};
   TEST(poll(&pfd, 1, -1) == 1);
   TEST(pfd.revents & POLLIN);
   char buf[4];
   TEST(read(fds[0], buf, sizeof(buf)) == 1);
   TEST(buf[0] == 'x');
+
+  // Invalid entries count even without requested events. The remaining
+  // reader is idle and must not block this poll.
+  repeated[2].fd = -1;
+  TEST(poll(repeated, 4, -1) == 2);
+  TEST(repeated[0].revents == POLLNVAL && repeated[3].revents == POLLNVAL);
+  TEST(repeated[1].revents == 0 && repeated[2].revents == 0);
 
   // Polling both ends of the same pipe in one call.
   struct pollfd pfds[2] = {

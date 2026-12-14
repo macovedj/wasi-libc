@@ -16,9 +16,17 @@ static int fds[2];
 
 static void *poller(void *arg) {
   (void)arg;
-  struct pollfd pfd = {.fd = fds[0], .events = POLLIN, .revents = 0};
-  TEST(poll(&pfd, 1, -1) == 1);
-  TEST(pfd.revents & POLLIN);
+  int alias = dup(fds[0]);
+  TEST(alias >= 0);
+  struct pollfd pfds[] = {
+      {.fd = alias, .events = POLLOUT},
+      {.fd = fds[0], .events = POLLIN},
+      {.fd = alias, .events = POLLIN},
+  };
+  TEST(poll(pfds, 3, -1) == 2);
+  TEST(pfds[0].revents == 0);
+  TEST(pfds[1].revents == POLLIN && pfds[2].revents == POLLIN);
+  TEST(close(alias) == 0);
   char c;
   TEST(read(fds[0], &c, 1) == 1);
   TEST(c == 'x');

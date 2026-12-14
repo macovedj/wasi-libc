@@ -52,17 +52,18 @@ int main(void) {
   int server, client;
   tcp_loopback_pair(&server, &client);
 
-  // Polling simultaneously isn't currently supported.
+  // Both entries register one wait and time out together.
   struct pollfd pfds[2] = {
       {.fd = server, .events = POLLRDNORM, .revents = 0},
       {.fd = server, .events = POLLRDNORM, .revents = 0},
   };
-  TEST(poll(pfds, 2, 0) == -1 && errno == EOPNOTSUPP);
+  TEST(poll(pfds, 2, 0) == 0);
+  TEST(pfds[0].revents == 0 && pfds[1].revents == 0);
 
-  // However once data arrives, polling still works.
   TEST(write(client, "x", 1) == 1);
-  struct pollfd one = {.fd = server, .events = POLLRDNORM, .revents = 0};
-  TEST(poll(&one, 1, -1) == 1);
+  TEST(poll(pfds, 2, -1) == 2);
+  TEST(pfds[0].revents == POLLRDNORM);
+  TEST(pfds[1].revents == POLLRDNORM);
 
   char buf[4];
   TEST(read(server, buf, sizeof(buf)) == 1);

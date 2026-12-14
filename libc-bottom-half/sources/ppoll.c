@@ -310,9 +310,25 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds,
 
 #elif defined(__wasip3__)
 
-typedef struct {
+// A WASIp3 waitable can only belong to one set. Register each open file
+// description once, including when several fd numbers refer to it via dup.
+typedef struct poll_group {
   descriptor_table_entry_t entry;
-  struct pollfd *pollfd;
+  short events;
+  short revents;
+  struct poll_group *next;
+} poll_group_t;
+
+// Allocate the hash buckets, group storage and input-to-group mapping
+// together. Only the first ngroups slots use their storage field.
+typedef struct {
+  poll_group_t *bucket;
+  poll_group_t storage;
+  poll_group_t *group;
+} poll_slot_t;
+
+typedef struct {
+  poll_group_t *group;
   uint32_t waitable;
   // Callback/data pointer to invoke when `waitable` receives an event, and that
   // runs any completion logic and figures out what to do next.
@@ -327,9 +343,8 @@ struct poll_state_t {
 
   wasip3_waitable_set_t set;
 
-  int event_count;
-  struct pollfd *cur_pollfd;
-  descriptor_table_entry_t *cur_entry;
+  bool any_ready;
+  poll_group_t *current;
 };
 
 int __wasilibc_poll_add(poll_state_t *state, uint32_t waitable,
@@ -338,53 +353,108 @@ int __wasilibc_poll_add(poll_state_t *state, uint32_t waitable,
     errno = ENOMEM;
     return -1;
   }
-  assert(state->cur_pollfd);
-  assert(state->cur_entry);
-  state->states[state->len].pollfd = state->cur_pollfd;
+  assert(state->current);
+  state->states[state->len].group = state->current;
   state->states[state->len].waitable = waitable;
   state->states[state->len].ready = ready;
   state->states[state->len].ready_data = ready_data;
-  descriptor_table_entry_inc(*state->cur_entry);
-  state->states[state->len].entry = *state->cur_entry;
   wasip3_waitable_join(waitable, state->set);
   state->len += 1;
   return 0;
 }
 
+static short poll_mask(short events) {
+  return events | POLLERR | POLLHUP | POLLNVAL;
+}
+
 void __wasilibc_poll_ready(poll_state_t *state, short events) {
-  assert(state->cur_pollfd);
-  // POLLERR, POLLHUP and POLLNVAL are always reported, regardless of the
-  // events the caller requested; only the maskable readiness events are
-  // filtered by the requested set.
-  short unmaskable = events & (POLLERR | POLLHUP | POLLNVAL);
-  events = (events & state->cur_pollfd->events) | unmaskable;
+  poll_group_t *group = state->current;
+  assert(group);
+  events &= poll_mask(group->events);
   if (events != 0) {
-    if (state->cur_pollfd->revents == 0) {
-      ++state->event_count;
-    }
-    state->cur_pollfd->revents |= events;
+    state->any_ready = true;
+    group->revents |= events;
   }
+}
+
+static size_t group_pollfds(struct pollfd *fds, size_t nfds, poll_slot_t *slots,
+                            bool *any_ready) {
+  size_t ngroups = 0;
+  for (size_t i = 0; i < nfds; ++i) {
+    if (fds[i].fd < 0)
+      continue;
+
+    descriptor_table_entry_t entry;
+    if (descriptor_table_get(fds[i].fd, &entry) < 0) {
+      fds[i].revents = POLLNVAL;
+      *any_ready = true;
+      continue;
+    }
+
+    // Mix the aligned pointer bits, then scale the hash to [0, nfds).
+    uint32_t hash = (uintptr_t)entry.data * 2654435761u;
+    size_t index = ((uint64_t)hash * nfds) >> 32;
+    poll_group_t **bucket = &slots[index].bucket;
+    poll_group_t *group = *bucket;
+    while (group && (group->entry.data != entry.data ||
+                     group->entry.vtable != entry.vtable))
+      group = group->next;
+    if (group) {
+      descriptor_table_entry_dec(entry);
+    } else {
+      group = &slots[ngroups++].storage;
+      group->entry = entry;
+      group->next = *bucket;
+      *bucket = group;
+    }
+    group->events |= fds[i].events;
+    slots[i].group = group;
+  }
+  return ngroups;
 }
 
 static int ppoll_impl(struct pollfd *fds, size_t nfds,
                       const struct timespec *timeout) {
-  // TODO(wasip3) this calculation of 2n+1 is a coarse approximation but not
-  // necessarily accurate. This worked well for wasip2 but this should be
-  // revisited for wasip3. Maybe make this a dynamically allocated array?
-  size_t max_pollables = (2 * nfds) + 1;
-  state_t states[max_pollables];
+  // Avoid allocating for small calls without putting unbounded arrays on
+  // the stack. Each group owns its entry until all callbacks have run.
+  enum { small = 8 };
+  poll_slot_t local_slots[small] = {0};
+  poll_slot_t *slots = local_slots;
+  if (nfds > small) {
+    slots = calloc(nfds, sizeof(*slots));
+    if (!slots) {
+      errno = ENOMEM;
+      return -1;
+    }
+  }
 
-  poll_state_t state;
+  poll_state_t state = {0};
+  size_t ngroups = group_pollfds(fds, nfds, slots, &state.any_ready);
+  defer {
+    for (size_t i = 0; i < ngroups; ++i)
+      descriptor_table_entry_dec(slots[i].storage.entry);
+    if (slots != local_slots)
+      free(slots);
+  }
+
+  // One read and one write wait per group. The timeout is handled separately.
+  state_t local_states[2 * small];
+  state.cap = 2 * ngroups;
+  state.states = local_states;
+  if (ngroups > small) {
+    state.states = calloc(state.cap, sizeof(*state.states));
+    if (!state.states) {
+      errno = ENOMEM;
+      return -1;
+    }
+  }
+  defer {
+    if (state.states != local_states)
+      free(state.states);
+  }
+
   state.set = wasip3_waitable_set_new();
-  state.states = states;
-  state.len = 0;
-  state.cap = max_pollables;
-  state.event_count = 0;
-  state.cur_pollfd = NULL;
-  state.cur_entry = NULL;
-
-  // Schedule cleanup of `state`, notably every waitable that's still in it, all
-  // the entries, and then the waitable-set itself.
+  // Detach pending waits and run their cleanup before releasing the groups.
   defer {
     for (size_t i = 0; i < state.len; i++) {
       state_t *s = &state.states[i];
@@ -392,13 +462,11 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds,
         wasip3_waitable_join(s->waitable, 0);
       if (s->ready)
         s->ready(s->ready_data, NULL, NULL);
-      descriptor_table_entry_dec(s->entry);
     }
     wasip3_waitable_set_drop(state.set);
   }
 
   // Tracks the timeout, if any, and the subtask being used to wait on that.
-  // Additioanlly schedule cleanup of this subtask.
   wasip3_subtask_t timeout_subtask = 0;
   defer {
     if (timeout_subtask != 0) {
@@ -408,33 +476,22 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds,
     }
   }
 
-  for (size_t i = 0; i < nfds; ++i) {
-    struct pollfd *pollfd = fds + i;
-    if (pollfd->fd < 0)
-      continue;
-    state.cur_pollfd = pollfd;
-    defer state.cur_pollfd = NULL;
-
-    descriptor_table_entry_t entry;
-    if (descriptor_table_get(pollfd->fd, &entry) < 0) {
-      __wasilibc_poll_ready(&state, POLLNVAL);
-      continue;
-    }
-    defer descriptor_table_entry_dec(entry);
-
-    state.cur_entry = &entry;
-    defer state.cur_entry = NULL;
+  for (size_t i = 0; i < ngroups; ++i) {
+    poll_group_t *group = &slots[i].storage;
+    descriptor_table_entry_t entry = group->entry;
+    state.current = group;
+    defer state.current = NULL;
 
     // If this descriptor has a custom registration function then
     // use that exclusively.
     if (entry.vtable->poll_register) {
-      if (entry.vtable->poll_register(entry.data, &state, pollfd->events) < 0)
+      if (entry.vtable->poll_register(entry.data, &state, group->events) < 0)
         return -1;
       continue;
     }
 
     // Strip POLLPRI, it is never reported in WASI (no OOB data).
-    short events = pollfd->events & ~POLLPRI;
+    short events = group->events & ~POLLPRI;
 
     // Without a custom registration handle read/write readiness
     // below, but everything else is unsupported.
@@ -475,7 +532,7 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds,
   // If something ended up being ready during registration then zero out the
   // timeout and continue proceeding as if this is a non-blocking call.
   struct timespec zero_timeout = {0};
-  if (state.event_count > 0)
+  if (state.any_ready)
     timeout = &zero_timeout;
 
   // If a timeout is specified then spawn a subtask using
@@ -545,21 +602,21 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds,
         state_t *p = &state.states[i];
         if (p->waitable != event.waitable)
           continue;
-        state.cur_pollfd = p->pollfd;
+        state.current = p->group;
         // Remove this waitable from the `waitable-set` as the `ready`
         // operation might end up deleting the handle. Set the list here to 0
         // so it's not removed down below.
         //
         // Then invoke the custom callback originally added for this
         // which will handle any necessary completion logic and updating
-        // `state.pollfd` with various events.
+        // the current group with various events.
         wasip3_waitable_join(p->waitable, 0);
         p->waitable = 0;
         assert(p->ready);
         p->ready(p->ready_data, &state, &event);
         p->ready = NULL;
         p->ready_data = NULL;
-        state.cur_pollfd = NULL;
+        state.current = NULL;
       }
     }
 
@@ -569,7 +626,16 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds,
     wasip3_waitable_set_poll(state.set, &event);
   }
 
-  return state.event_count;
+  // Report readiness separately for each caller-supplied mask.
+  int count = 0;
+  for (size_t i = 0; i < nfds; ++i) {
+    poll_group_t *group = slots[i].group;
+    if (group)
+      fds[i].revents = group->revents & poll_mask(fds[i].events);
+    if (fds[i].revents)
+      ++count;
+  }
+  return count;
 }
 
 #elif defined(__webp2__)

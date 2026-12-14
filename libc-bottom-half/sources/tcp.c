@@ -1134,9 +1134,9 @@ static int tcp_poll_register(void *data, poll_state_t *state, short events) {
         return -1;
       }
       // Subtasks can only be in one waitable-set at a time, so if the connect
-      // subtask is already registered with a `poll` — either another thread's
-      // or this same `poll` call listing this socket twice — this can't be
-      // supported. The flag is cleared in `tcp_connect_ready`, which `poll`
+      // subtask is already registered with another thread's `poll`, this
+      // can't be supported. Duplicate entries within a call are grouped.
+      // The flag is cleared in `tcp_connect_ready`, which `poll`
       // invokes both when the subtask completes and when the poll is torn
       // down.
       if (conn->polling) {

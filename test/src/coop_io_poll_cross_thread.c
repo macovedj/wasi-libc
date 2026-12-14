@@ -85,6 +85,19 @@ int main(void) {
   pfd.revents = 0;
   TEST(poll(&pfd, 1, 0) == -1 && errno == EOPNOTSUPP);
 
+  // A later registration failure must release the earlier group's wait.
+  int fds[2];
+  TEST(pipe(fds) == 0);
+  struct pollfd mixed[] = {
+      {.fd = fds[0], .events = POLLIN},
+      {.fd = conn_fd, .events = POLLIN},
+      {.fd = fds[0], .events = POLLIN},
+  };
+  TEST(poll(mixed, 3, 0) == -1 && errno == EOPNOTSUPP);
+  TEST(poll(mixed, 1, 0) == 0);
+  TEST(close(fds[0]) == 0);
+  TEST(close(fds[1]) == 0);
+
   // Complete the first poll.
   TEST(write(client, "ping", 4) == 4);
   TEST(pthread_join(pt, NULL) == 0);

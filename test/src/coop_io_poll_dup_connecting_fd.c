@@ -41,18 +41,14 @@ int main(void) {
   if (!(rc == -1 && connect_errno == EINPROGRESS))
     t_error("connect failed (rc = %d, errno = %d)\n", rc, connect_errno);
 
-  // Polling the connecting socket twice in one call isn't supported.
+  // Both entries should observe the same connect completion.
   struct pollfd pfds[2] = {
       {.fd = cfd, .events = POLLWRNORM, .revents = 0},
       {.fd = cfd, .events = POLLWRNORM, .revents = 0},
   };
-  TEST(poll(pfds, 2, -1) == -1 && errno == EOPNOTSUPP);
-
-  // The failed poll cleaned up after itself: a single-entry poll completes the
-  // connect.
-  struct pollfd one = {.fd = cfd, .events = POLLWRNORM, .revents = 0};
-  TEST(poll(&one, 1, -1) == 1);
-  TEST(one.revents & POLLWRNORM);
+  TEST(poll(pfds, 2, -1) == 2);
+  TEST(pfds[0].revents == POLLWRNORM);
+  TEST(pfds[1].revents == POLLWRNORM);
 
   // And the connect actually succeeded.
   int err = -1;
